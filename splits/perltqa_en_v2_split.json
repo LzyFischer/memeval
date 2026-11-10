@@ -1,0 +1,18 @@
+{
+ "train": [
+  "perltqa-19",
+  "perltqa-9"
+ ],
+ "val": [
+  "perltqa-2"
+ ],
+ "test": [
+  "perltqa-10",
+  "perltqa-11",
+  "perltqa-3",
+  "perltqa-8",
+  "perltqa-5",
+  "perltqa-6",
+  "perltqa-4"
+ ]
+}

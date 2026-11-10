@@ -1,0 +1,17 @@
+{
+ "train": [
+  "conv-26",
+  "conv-41",
+  "conv-42",
+  "conv-43",
+  "conv-44",
+  "conv-47",
+  "conv-50"
+ ],
+ "val": [],
+ "test": [
+  "conv-30",
+  "conv-48",
+  "conv-49"
+ ]
+}

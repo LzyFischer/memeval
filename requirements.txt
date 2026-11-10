@@ -1,0 +1,10 @@
+vllm>=0.8.5          # serves Qwen3-8B / gemma-3-4b-it (install in the same or a separate env)
+openai>=1.40
+sentence-transformers>=3.0
+transformers>=4.51
+numpy
+nltk
+jinja2
+rank_bm25            # SimpleMem lexical layer
+dateparser           # SimpleMem symbolic layer (time_expression -> range)
+llmlingua            # LightMem pre-compression (set compress=false to skip)

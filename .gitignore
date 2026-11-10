@@ -1,0 +1,7 @@
+configs/judge.json
+outputs/
+logs/
+__pycache__/
+.DS_Store
+*.pyc
+*.tmp

@@ -1,0 +1,13 @@
+{
+  "provider": "tinker",
+  "base_url": "https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1",
+  "api_key": "YOUR_TINKER_API_KEY",
+  "api_key_env": "TINKER_API_KEY",
+  "model": "deepseek-ai/DeepSeek-V3.1",
+  "temperature": 0.0,
+  "max_tokens": 2048,
+  "use_json_format": false,
+  "max_concurrency": 8,
+  "max_retries": 5,
+  "timeout": 300
+}
