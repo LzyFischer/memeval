@@ -1,0 +1,15 @@
+[submodule "third_party/mem0"]
+	path = third_party/mem0
+	url = https://github.com/mem0ai/mem0.git
+[submodule "third_party/A-mem"]
+	path = third_party/A-mem
+	url = https://github.com/WujiangXu/A-mem.git
+[submodule "third_party/LightMem"]
+	path = third_party/LightMem
+	url = https://github.com/zjunlp/LightMem.git
+[submodule "third_party/SimpleMem"]
+	path = third_party/SimpleMem
+	url = https://github.com/aiming-lab/SimpleMem.git
+[submodule "third_party/locomo"]
+	path = third_party/locomo
+	url = https://github.com/snap-research/locomo.git

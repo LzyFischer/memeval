@@ -1,3 +1,4 @@
+import os
 import pickle
 import time
 
@@ -11,6 +12,10 @@ class MemoryMethod:
     answer(qa, question)   : -> {"prediction": str, "context": str}
     `question` is qa["question"], already rewritten by run.py for category-5 (LoCoMo option format)
     unless the method sets handles_cat5=True (then it receives the raw question).
+
+    Persistence: run.py gives every conversation its own directory `self.store_dir` (set before
+    build/load). Methods backed by an official implementation keep that implementation's own store
+    there (Qdrant / LanceDB / pickles); the default save/load pickles `state_dict()`.
     """
 
     name = "base"
@@ -23,6 +28,8 @@ class MemoryMethod:
         self.cfg = {**self.default_cfg, **{k: v for k, v in cfg.items() if v is not None}}
         self.sample = None
         self.sid = "?"            # set by run.py
+        self.store_dir = None     # set by run.py
+        self.phase = "build"      # token-usage tag, switched to "answer" by run.py
         self.log_interval = 30    # seconds between progress lines (set by run.py)
         self._last_tick = {}
 
@@ -40,12 +47,12 @@ class MemoryMethod:
     def load_state_dict(self, state):
         pass
 
-    def save(self, path):
-        with open(path, "wb") as f:
+    def save(self):
+        with open(os.path.join(self.store_dir, "state.pkl"), "wb") as f:
             pickle.dump(self.state_dict(), f)
 
-    def load(self, path):
-        with open(path, "rb") as f:
+    def load(self):
+        with open(os.path.join(self.store_dir, "state.pkl"), "rb") as f:
             self.load_state_dict(pickle.load(f))
 
     # --- interface ----------------------------------------------------------

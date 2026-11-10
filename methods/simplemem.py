@@ -1,269 +1,131 @@
-"""SimpleMem (aiming-lab/SimpleMem @ db80b6a, simplemem/core + test_locomo10.py), in-process.
+"""SimpleMem, run through the official code (third_party/SimpleMem @ db80b6a, aiming-lab/SimpleMem).
 
-Build (MemoryBuilder.add_dialogues_parallel): dialogues "[<session date_time>] Speaker: text"
-  (images as "[Image: caption] text"), windows of 40 with step 38 (overlap 2) + the remainder,
-  processed in parallel (so the "previous window entries" context is empty, as in the default config),
-  temperature 0.1, up to 3 parse retries -> MemoryEntry(lossless_restatement, keywords, timestamp,
-  location, persons, entities, topic). Embedding of lossless_restatement with Qwen3-Embedding-0.6B.
-Retrieve (HybridRetriever, ENABLE_PLANNING/REFLECTION=True, MAX_REFLECTION_ROUNDS=2):
-  information-requirement analysis -> targeted queries (<=4, incl. original) -> semantic top-25 each
-  + query analysis -> BM25 top-5 over lossless_restatement (LanceDB/Tantivy en_stem FTS in the
-  original; rank_bm25 + Porter stemmer here) + structured metadata filter top-5 -> dedup ->
-  reflection rounds (completeness check / missing-info queries). Category-5 questions disable reflection.
-Answer (AnswerGenerator): JSON {"reasoning", "answer"}, temperature 0.1.
+Build  = test_locomo10.py :: LoCoMoTester.test_sample: convert_to_dialogues(parse_conversation(...))
+         -> SimpleMemSystem.add_dialogues -> finalize (MemoryBuilder: windows of 40 / overlap 2, parallel,
+         LanceDB table with Qwen3-Embedding-0.6B vectors + Tantivy FTS).
+Answer = LoCoMoTester._process_single_question: HybridRetriever.retrieve (planning + semantic/keyword/
+         structured search + reflection; reflection off for category 5) -> AnswerGenerator.generate_answer,
+         or LoCoMoTester.generate_category5_answer for category 5 (handles_cat5=True).
+
+Settings: the official `config.py` is config.py.example executed as is, with only the endpoint lines
+changed (OPENAI_API_KEY / OPENAI_BASE_URL / LLM_MODEL -> our vLLM server) and USE_STREAMING=False
+(identical text, but non-streaming responses carry token usage). LLMClient's OpenAI client is swapped
+for common.TrackedOpenAI (transport only). One SimpleMemSystem + LanceDB directory per conversation,
+as test_locomo10.py does by clearing the store before every sample. The embedding model object is
+shared by the conversations processed concurrently (same weights, encode() serialised by a lock) so
+that ten copies of Qwen3-Embedding do not have to fit on the GPU.
 """
-import re
-from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+import os
+import sys
+import threading
+import types
 
-import numpy as np
-
-from common import extract_json, log, iter_sessions, topk_cosine
-from prompts import simplemem_prompts as P
+from common import silence_prints, third_party
 from .base import MemoryMethod
 
-try:
-    from nltk.stem import PorterStemmer
-    _stem = PorterStemmer().stem
-except Exception:  # pragma: no cover
-    _stem = lambda w: w  # noqa
+_IMPORT_LOCK = threading.Lock()
+_MODS = {}
 
 
-def _bm25_tok(text):
-    return [_stem(w) for w in re.findall(r"\w+", str(text).lower())]
+class _SharedEmbedding:
+    def __init__(self, real):
+        self._real, self._lock = real, threading.Lock()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def encode(self, *a, **k):
+        with self._lock:
+            return self._real.encode(*a, **k)
+
+
+def _official(llm):
+    with _IMPORT_LOCK:
+        if not _MODS:
+            root = third_party("SimpleMem")
+            if root not in sys.path:
+                sys.path.insert(0, root)
+            cfg = types.ModuleType("config")  # the user config.py that SimpleMem's settings import first
+            cfg.__file__ = os.path.join(root, "config.py.example")
+            with open(cfg.__file__) as f:
+                exec(compile(f.read(), cfg.__file__, "exec"), cfg.__dict__)
+            cfg.OPENAI_API_KEY = "EMPTY"
+            cfg.OPENAI_BASE_URL = str(llm.client.base_url)
+            cfg.LLM_MODEL = llm.model
+            cfg.USE_STREAMING = False
+            sys.modules["config"] = cfg
+            import main as sm_main
+            import test_locomo10
+            from simplemem.core import answer_generator, hybrid_retriever, memory_builder
+            from simplemem.core.utils import embedding, llm_client
+            silence_prints(sm_main, test_locomo10, answer_generator, hybrid_retriever, memory_builder,
+                           embedding, llm_client)
+            shared = {}
+            real_cls = sm_main.EmbeddingModel
+
+            def shared_embedding(*a, **k):  # called under _SYS_LOCK
+                if "m" not in shared:
+                    shared["m"] = _SharedEmbedding(real_cls(*a, **k))
+                return shared["m"]
+
+            sm_main.EmbeddingModel = shared_embedding
+            _MODS.update(System=sm_main.SimpleMemSystem, Tester=test_locomo10.LoCoMoTester,
+                         parse_conversation=test_locomo10.parse_conversation, config=cfg)
+        return _MODS
+
+
+_SYS_LOCK = threading.Lock()
+
+
+class _Sample:
+    def __init__(self, conversation):
+        self.conversation = conversation
 
 
 class SimpleMem(MemoryMethod):
     name = "simplemem"
-    default_cfg = {"embed_model": "Qwen/Qwen3-Embedding-0.6B", "window_size": 40, "overlap_size": 2,
-                   "semantic_top_k": 25, "keyword_top_k": 5, "structured_top_k": 5,
-                   "enable_planning": True, "enable_reflection": True, "max_reflection_rounds": 2,
-                   "workers": 16, "max_tokens": 8192}
+    handles_cat5 = True
+    default_cfg = {}
+
+    @classmethod
+    def preload(cls, llm, mem_dir, cfg):
+        _official(llm)
 
     def __init__(self, llm, embedder_fn=None, **cfg):
         super().__init__(llm, embedder_fn, **cfg)
-        self.emb = embedder_fn(self.cfg["embed_model"])
-        self.entries, self.embs, self.bm25 = [], None, None
+        self.mods = _official(llm)
+        self.system = None
 
-    def _call(self, system, prompt, temperature, tag):
-        return self.llm.chat([{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                             temperature=temperature, max_tokens=self.cfg["max_tokens"], tag=tag)
-
-    # ------------------------------------------------------------------ build
-    def _extract_window(self, window):
-        dialogue_text = "\n".join(window)
-        prompt = P.EXTRACTION_PROMPT.format(context="", dialogue_text=dialogue_text)
-        for _ in range(3):
-            try:
-                data = extract_json(self._call(P.EXTRACTION_SYSTEM, prompt, 0.1, "build"))
-                if not isinstance(data, list):
-                    raise ValueError("expected list")
-                out = []
-                for it in data:
-                    if not isinstance(it, dict) or not it.get("lossless_restatement"):
-                        continue
-                    out.append({"lossless_restatement": str(it["lossless_restatement"]),
-                                "keywords": [str(x) for x in (it.get("keywords") or [])],
-                                "timestamp": it.get("timestamp") if it.get("timestamp") not in ("null", "") else None,
-                                "location": it.get("location") if it.get("location") not in ("null", "") else None,
-                                "persons": [str(x) for x in (it.get("persons") or [])],
-                                "entities": [str(x) for x in (it.get("entities") or [])],
-                                "topic": it.get("topic")})
-                return out
-            except Exception as e:
-                err = e
-        log(f"[simplemem][{self.sid}] window failed after 3 attempts: {err}")
-        return []
+    def _make_system(self, clear):
+        with _SYS_LOCK:  # the first call loads the shared embedding model
+            system = self.mods["System"](db_path=os.path.join(self.store_dir, "lancedb"),
+                                         table_name="memory_entries", clear_db=clear)
+        system.llm_client.client = self.llm.openai_client(self)
+        self.system = system
+        self.tester = self.mods["Tester"](system, dataset_path="", use_llm_judge=False)
 
     def build(self, sample):
-        dialogues = []
-        for _, date_time, turns in iter_sessions(sample):
-            for t in turns:
-                text = t.get("text", "")
-                if "img_url" in t and "blip_caption" in t:
-                    cap = f"[Image: {t['blip_caption']}]"
-                    text = f"{cap} {text}" if text else cap
-                dialogues.append(f"[{date_time}] {t['speaker']}: {text}")
-        W, step = self.cfg["window_size"], self.cfg["window_size"] - self.cfg["overlap_size"]
-        windows, pos = [], 0
-        while pos + W <= len(dialogues):
-            windows.append(dialogues[pos:pos + W])
-            pos += step
-        if dialogues[pos:]:
-            windows.append(dialogues[pos:])
-        done = [0]
+        self._make_system(clear=True)
+        dialogues = self.tester.convert_to_dialogues(_Sample(self.mods["parse_conversation"](sample["conversation"])))
+        self.system.add_dialogues(dialogues)
+        self.system.finalize()
+        self.tick(1, 1, "build", f"entries={len(self.system.get_all_memories())}")
 
-        def _extract_logged(w):
-            out = self._extract_window(w)
-            done[0] += 1
-            self.tick(done[0], len(windows), "extract", f"entries+={len(out)}")
-            return out
+    def save(self):
+        pass  # LanceDB is on disk
 
-        with ThreadPoolExecutor(self.cfg["workers"]) as ex:
-            self.entries = [e for r in ex.map(_extract_logged, windows) for e in r]
-        self._index()
-
-    def _index(self):
-        texts = [e["lossless_restatement"] for e in self.entries]
-        self.embs = self.emb.encode(texts) if texts else None
-        from rank_bm25 import BM25Okapi
-        self.bm25 = BM25Okapi([_bm25_tok(t) for t in texts]) if texts else None
-
-    def state_dict(self):
-        return {"entries": self.entries, "embs": self.embs}
-
-    def load_state_dict(self, s):
-        self.entries = s["entries"]
-        self._index()
-
-    # ------------------------------------------------------------------ search paths
-    def _semantic(self, q):
-        idx, _ = topk_cosine(self.emb.encode(q, is_query=True), self.embs, self.cfg["semantic_top_k"])
-        return list(idx)
-
-    def _keyword(self, keywords):
-        if not keywords or self.bm25 is None:
-            return []
-        scores = self.bm25.get_scores(_bm25_tok(" ".join(map(str, keywords))))
-        idx = [i for i in np.argsort(-scores) if scores[i] > 0]
-        return idx[: self.cfg["keyword_top_k"]]
-
-    @staticmethod
-    def _parse_time_range(expr):
-        try:
-            import dateparser
-            d = dateparser.parse(expr, settings={"PREFER_DATES_FROM": "past"})
-            if d:
-                s, e = d.replace(hour=0, minute=0, second=0), d.replace(hour=23, minute=59, second=59)
-                if "week" in expr.lower():
-                    s, e = s - timedelta(days=7), e + timedelta(days=7)
-                return s.isoformat(), e.isoformat()
-        except Exception:
-            pass
-        return None
-
-    def _structured(self, qa_):
-        persons, location, entities = qa_.get("persons") or [], qa_.get("location"), qa_.get("entities") or []
-        tr = self._parse_time_range(qa_["time_expression"]) if qa_.get("time_expression") else None
-        if not any([persons, location, entities, tr]):
-            return []
-        out = []
-        for i, e in enumerate(self.entries):  # AND of conditions, as in the LanceDB WHERE clause
-            if persons and not set(persons) & set(e["persons"]):
-                continue
-            if location and (not e["location"] or location not in str(e["location"])):
-                continue
-            if entities and not set(entities) & set(e["entities"]):
-                continue
-            if tr and not (e["timestamp"] and tr[0] <= str(e["timestamp"]) <= tr[1]):
-                continue
-            out.append(i)
-            if len(out) >= self.cfg["structured_top_k"]:
-                break
-        return out
-
-    def _json_call(self, system, prompt, temperature, fallback, retries=1):
-        for _ in range(retries):
-            try:
-                r = extract_json(self._call(system, prompt, temperature, "answer"))
-                if isinstance(r, dict):
-                    return r
-            except Exception:
-                pass
-        return fallback
-
-    def _ctx_check(self, idx):
-        lines = []
-        for k, i in enumerate(idx, 1):
-            e = self.entries[i]
-            parts = [f"[Info {k}] {e['lossless_restatement']}"]
-            if e["timestamp"]:
-                parts.append(f"Time: {e['timestamp']}")
-            lines.append(" | ".join(parts))
-        return "\n".join(lines)
-
-    @staticmethod
-    def _dedup(idx):
-        seen, out = set(), []
-        for i in idx:
-            if i not in seen:
-                seen.add(i)
-                out.append(i)
-        return out
-
-    def retrieve(self, query, enable_reflection=True):
-        if not self.entries:
-            return []
-        if not self.cfg["enable_planning"]:
-            return self._semantic(query)
-        plan = self._json_call(P.INFO_REQ_SYSTEM, P.INFO_REQ_PROMPT.format(query=query), 0.2, {
-            "question_type": "general", "key_entities": [query],
-            "required_info": [{"info_type": "general", "description": "relevant information", "priority": "high"}],
-            "relationships": [], "minimal_queries_needed": 1})
-        tq = self._json_call(P.TARGETED_QUERY_SYSTEM, P.TARGETED_QUERY_PROMPT.format(
-            original_query=query, question_type=plan.get("question_type", "general"),
-            key_entities=plan.get("key_entities", []), required_info=plan.get("required_info", []),
-            relationships=plan.get("relationships", []),
-            minimal_queries_needed=plan.get("minimal_queries_needed", 1)), 0.3, {"queries": [query]})
-        queries = [str(q) for q in (tq.get("queries") or [query])]
-        if query not in queries:
-            queries.insert(0, query)
-        queries = queries[:4]
-        results = [i for q in queries for i in self._semantic(q)]
-        qa_ = self._json_call(P.ANALYZE_QUERY_SYSTEM, P.ANALYZE_QUERY_PROMPT.format(query=query), 0.1, {
-            "keywords": [query], "persons": [], "time_expression": None, "location": None, "entities": []},
-            retries=3)
-        results += self._keyword(qa_.get("keywords") or [query])
-        results += self._structured(qa_)
-        results = self._dedup(results)
-        if enable_reflection and self.cfg["enable_reflection"]:
-            req = plan.get("required_info", [])
-            for _ in range(self.cfg["max_reflection_rounds"]):
-                if not results:
-                    break
-                ctx = self._ctx_check(results)
-                a = self._json_call(P.COMPLETENESS_SYSTEM, P.COMPLETENESS_PROMPT.format(
-                    query=query, required_info=req, context_str=ctx), 0.1, {"assessment": "incomplete"})
-                if a.get("assessment", "incomplete") == "complete":
-                    break
-                m = self._json_call(P.MISSING_QUERY_SYSTEM, P.MISSING_QUERY_PROMPT.format(
-                    original_query=query, required_info=req, context_str=ctx), 0.3, {"targeted_queries": []})
-                extra = [i for q in (m.get("targeted_queries") or []) for i in self._semantic(str(q))]
-                results = self._dedup(results + extra)
-        return results
-
-    # ------------------------------------------------------------------ answer
-    def _fmt(self, idx):
-        out = []
-        for k, i in enumerate(idx, 1):
-            e = self.entries[i]
-            parts = [f"[Context {k}]", f"Content: {e['lossless_restatement']}"]
-            if e["timestamp"]:
-                parts.append(f"Time: {e['timestamp']}")
-            if e["location"]:
-                parts.append(f"Location: {e['location']}")
-            if e["persons"]:
-                parts.append(f"Persons: {', '.join(e['persons'])}")
-            if e["entities"]:
-                parts.append(f"Related Entities: {', '.join(e['entities'])}")
-            if e["topic"]:
-                parts.append(f"Topic: {e['topic']}")
-            out.append("\n".join(parts))
-        return "\n\n".join(out)
+    def load(self):
+        self._make_system(clear=False)
 
     def answer(self, qa, question):
-        idx = self.retrieve(question, enable_reflection=(qa["category"] != 5))
-        if not idx:
-            return {"prediction": "No relevant information found", "context": ""}
-        ctx = self._fmt(idx)
-        prompt = P.ANSWER_PROMPT.format(query=question, context_str=ctx)
-        pred = None
-        for _ in range(3):
-            resp = self._call(P.ANSWER_SYSTEM, prompt, 0.1, "answer")
-            try:
-                r = extract_json(resp)
-                pred = r.get("answer", resp.strip()) if isinstance(r, dict) else resp.strip()
-                break
-            except Exception:
-                pred = resp.strip()
-        return {"prediction": str(pred), "context": ctx}
+        # LoCoMoTester._process_single_question without the metric computation
+        category = qa["category"]
+        if category == 5:
+            contexts = self.system.hybrid_retriever.retrieve(question, enable_reflection=False)
+            adversarial_answer = qa.get("adversarial_answer") or "Unknown answer"
+            answer = self.tester.generate_category5_answer(question, contexts, adversarial_answer)
+        else:
+            contexts = self.system.hybrid_retriever.retrieve(question)
+            answer = self.system.answer_generator.generate_answer(question, contexts)
+        ctx = self.system.answer_generator._format_contexts(contexts) if contexts else ""
+        return {"prediction": str(answer).strip(), "context": ctx}

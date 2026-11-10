@@ -12,7 +12,7 @@ from collections import Counter, defaultdict
 import numpy as np
 from nltk.stem import PorterStemmer
 
-from prompts.mem0_eval_prompts import ACCURACY_PROMPT
+from evalprompts.mem0_eval_prompts import ACCURACY_PROMPT
 
 ps = PorterStemmer()
 

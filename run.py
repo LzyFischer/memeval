@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import random
+import shutil
 import sys
 import threading
 import time
@@ -19,7 +20,7 @@ from common import (LLM, get_embedder, gold_answer, load_judge_config, load_loco
                     log, make_judge_llm, save_json, select_qas)
 from evaluate import bleu1, locomo_f1, print_summary, summarize  # noqa: E402
 from judge import judge_predictions  # noqa: E402
-from prompts.locomo_prompts import CAT5_SUFFIX  # noqa: E402
+from evalprompts.locomo_prompts import CAT5_SUFFIX  # noqa: E402
 
 METHODS = {
     "locomo": ("methods.locomo", "LoCoMoFullContext"),
@@ -58,7 +59,7 @@ def main():
                     help="tinker = endpoint in --judge_config (default: DeepSeek on Tinker); "
                          "self = the model under test; none = F1/BLEU-1 only (judge later with judge.py)")
     ap.add_argument("--judge_config", default="configs/judge.json")
-    ap.add_argument("--opt", nargs="*", default=[], help="method config overrides, e.g. top_k=10 compress=false")
+    ap.add_argument("--opt", nargs="*", default=[], help="method config overrides, e.g. top_k=10")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--limit_convs", type=int, default=None, help="debug: only first N conversations")
     ap.add_argument("--log_interval", type=float, default=30, help="seconds between progress lines")
@@ -81,8 +82,10 @@ def main():
     model_tag = args.model.rstrip("/").split("/")[-1]
     split_tag = (os.path.splitext(os.path.basename(args.split_file))[0] + f"-{args.split}") if args.split_file else "all"
     root = os.path.join(args.out_dir, args.method, model_tag)
-    mem_dir = os.path.join(root, f"memory_{cfg_hash}")
-    res_dir = os.path.join(root, f"{split_tag}_{cfg_hash}")
+    # "official" = methods run through the vendored official code (third_party/); keeps these runs apart
+    # from the earlier in-process re-implementation outputs (memory_<cfg>/, <split>_<cfg>/)
+    mem_dir = os.path.join(root, f"memory_official_{cfg_hash}")
+    res_dir = os.path.join(root, f"{split_tag}_official_{cfg_hash}")
     os.makedirs(mem_dir, exist_ok=True)
     os.makedirs(res_dir, exist_ok=True)
     pred_path = os.path.join(res_dir, "predictions.jsonl")
@@ -98,6 +101,11 @@ def main():
     prog = {"n": 0, "f1": 0.0, "t0": time.time(), "last": 0.0}
 
     llm = LLM(args.model, args.base_url)
+    if hasattr(Method, "preload"):  # one-time, single-threaded setup of the official code
+        Method.preload(llm, mem_dir, cfg)
+    workers = min(args.workers, getattr(Method, "max_workers", args.workers))
+    if workers != args.workers:
+        log(f"[run] {args.method}: {workers} conversations in parallel (method limit)")
     judge, judge_cfg = None, None
     if args.judge == "tinker":
         judge_cfg = load_judge_config(args.judge_config)  # fail early if the key is missing
@@ -116,17 +124,22 @@ def main():
             return
         m = Method(llm, embedder_fn=get_embedder, **cfg)
         m.sid, m.log_interval = sid, args.log_interval
-        mem_path = os.path.join(mem_dir, f"{sid}.pkl")
-        if os.path.exists(mem_path) and not args.rebuild:
-            m.load(mem_path)
-            log(f"[build] {sid}: loaded cached memory {mem_path}")
+        m.store_dir = os.path.join(mem_dir, sid)
+        done_flag = os.path.join(m.store_dir, "DONE")
+        if os.path.exists(done_flag) and not args.rebuild:
+            m.load()
+            log(f"[build] {sid}: loaded cached memory {m.store_dir}")
         else:
+            shutil.rmtree(m.store_dir, ignore_errors=True)  # a half-built store is never reused
+            os.makedirs(m.store_dir)
             log(f"[build] {sid}: start")
             t0 = time.time()
             m.build(sample)
             build_times[sid] = time.time() - t0
-            m.save(mem_path)
-            log(f"[build] {sid}: done in {build_times[sid] / 60:.1f} min -> {mem_path}")
+            m.save()
+            open(done_flag, "w").close()
+            log(f"[build] {sid}: done in {build_times[sid] / 60:.1f} min -> {m.store_dir}")
+        m.phase = "answer"
         log(f"[answer] {sid}: {len(todo)} questions")
         rng = random.Random(f"{args.seed}-{sid}")
         cat5_opts = {}
@@ -183,7 +196,7 @@ def main():
         except Exception:
             traceback.print_exc()
 
-    with ThreadPoolExecutor(args.workers) as ex:
+    with ThreadPoolExecutor(workers) as ex:
         list(ex.map(safe, jobs))
 
     wanted = {(s["sample_id"], i) for s, qas in jobs for i, _ in qas}

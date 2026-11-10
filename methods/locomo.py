@@ -11,7 +11,7 @@ once the budget is hit).
 """
 import threading
 
-from prompts.locomo_prompts import CAT2_SUFFIX, CONV_START_PROMPT, QA_PROMPT, QA_PROMPT_CAT_5
+from evalprompts.locomo_prompts import CAT2_SUFFIX, CONV_START_PROMPT, QA_PROMPT, QA_PROMPT_CAT_5
 from common import iter_sessions, log, speakers
 from .base import MemoryMethod
 

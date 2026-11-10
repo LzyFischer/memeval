@@ -86,6 +86,96 @@ class LLM:
         return {k: dict(v) for k, v in self.usage.items()}
 
 
+    def openai_client(self, owner):
+        """An object that stands in for `openai.OpenAI(...)` inside the official code (see TrackedOpenAI)."""
+        return TrackedOpenAI(self, owner)
+
+
+class TrackedOpenAI:
+    """Transport-only stand-in for the `openai.OpenAI` client that the official implementations create.
+
+    The official code builds its own client (pointed at OpenAI by default). We swap that object for this
+    one after construction, so prompts, parameters, retries and parsing stay exactly the official ones.
+    Only the transport changes:
+      - requests go to our vLLM endpoint (`llm.client`); `model` is whatever the official code passes
+        (we configure it with the served model name)
+      - Qwen3: `chat_template_kwargs.enable_thinking=False` is merged into extra_body
+      - a request made only of system messages is sent as user messages (Gemma-3 has no system turn)
+      - a residual <think> block is stripped from the returned text
+      - token usage is recorded under `owner.phase` ("build" / "answer")
+    Everything else (`.embeddings`, ...) is forwarded to the real client.
+    """
+
+    def __init__(self, llm, owner):
+        self._llm, self._owner = llm, owner
+        self.chat = _Namespace(completions=_Namespace(create=self._create))
+
+    def __getattr__(self, name):
+        return getattr(self._llm.client, name)
+
+    def _create(self, **kwargs):
+        llm = self._llm
+        msgs = kwargs.get("messages") or []
+        if msgs and all(m.get("role") == "system" for m in msgs):
+            kwargs["messages"] = [{**m, "role": "user"} for m in msgs]
+        if llm.is_qwen3:
+            eb = dict(kwargs.get("extra_body") or {})
+            eb["chat_template_kwargs"] = {**eb.get("chat_template_kwargs", {}), "enable_thinking": False}
+            eb.pop("enable_thinking", None)  # DashScope-style flag (SimpleMem); vLLM uses the template kwarg
+            kwargs["extra_body"] = eb
+        if kwargs.get("stream"):
+            kwargs.setdefault("stream_options", {"include_usage": True})
+        if llm._sem:
+            with llm._sem:
+                resp = llm.client.chat.completions.create(**kwargs)
+        else:
+            resp = llm.client.chat.completions.create(**kwargs)
+        if kwargs.get("stream"):
+            return self._stream(resp)
+        for ch in resp.choices or []:
+            if ch.message is not None and ch.message.content and "</think>" in ch.message.content:
+                t = re.sub(r"<think>.*?</think>", "", ch.message.content, flags=re.S)
+                ch.message.content = t.split("</think>")[-1].strip()
+        self._record(resp.usage)
+        return resp
+
+    def _stream(self, resp):
+        for chunk in resp:
+            if getattr(chunk, "usage", None) is not None:
+                self._record(chunk.usage)
+            yield chunk
+
+    def _record(self, usage):
+        if usage is None:
+            return
+        with self._llm._lock:
+            u = self._llm.usage[getattr(self._owner, "phase", "other")]
+            u["calls"] += 1
+            u["prompt_tokens"] += usage.prompt_tokens or 0
+            u["completion_tokens"] += usage.completion_tokens or 0
+
+
+class _Namespace:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def silence_prints(*modules):
+    """Official code prints every prompt/response; shadow `print` in those modules (MEMEVAL_VERBOSE=1 keeps it)."""
+    if os.environ.get("MEMEVAL_VERBOSE") == "1":
+        return
+    for m in modules:
+        m.print = lambda *a, **k: None
+
+
+def third_party(name):
+    """Absolute path of a vendored official repo (git submodule under third_party/)."""
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "third_party", name)
+    if not os.path.isdir(p) or not os.listdir(p):
+        raise RuntimeError(f"{p} is missing: run `git submodule update --init --recursive`")
+    return p
+
+
 def load_judge_config(path="configs/judge.json"):
     """Judge endpoint config. The API key can also come from the env var named in `api_key_env`."""
     with open(path) as f:

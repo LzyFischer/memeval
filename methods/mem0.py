@@ -1,174 +1,177 @@
-"""Mem0 (mem0ai/mem0 @ v0.1.118) - classic extract -> update pipeline, re-implemented in-process.
+"""Mem0, run through the official code (third_party/mem0 @ v0.1.118 + pip `mem0ai==0.1.118`).
 
-Add (mem0/memory/main.py::_add_to_vector_store):
-  1. facts = LLM(system=FACT_RETRIEVAL_PROMPT, user="Input:\\n"+parse_messages(msgs), json_object)["facts"]
-  2. for each fact: top-5 existing memories (same user) by embedding -> dedup -> ids mapped to "0","1",...
-  3. LLM(user=get_update_memory_messages(old, facts), json_object) -> ADD / UPDATE / DELETE / NONE
-LoCoMo protocol (evaluation/src/memzero/add.py): one memory store per speaker; for speaker A,
-A's turns are role=user ("A: text") and B's are role=assistant; batches of 2 messages; metadata
-timestamp = session date_time.
-Search/answer (evaluation/src/memzero/search.py): top_k=30 per speaker, memories rendered as
-json.dumps(["<timestamp>: <memory>", ...], indent=4) into evaluation/prompts.py::ANSWER_PROMPT,
-sent as a single system message with temperature 0.
-Differences vs. the library: in-memory numpy vector store instead of Qdrant; local
-sentence-transformers embedder instead of OpenAI embeddings.
+Build  = evaluation/src/memzero/add.py :: MemoryADD.process_conversation      (called as is)
+Answer = evaluation/src/memzero/search.py :: MemorySearch.answer_question     (called as is)
+
+The official LoCoMo scripts talk to the hosted Mem0 platform (`MemoryClient`, needs a Mem0 account).
+Here `mem0_client` is `_LocalClient`, which serves the same calls (add / search / delete_all /
+update_project) with the open-source `mem0.Memory` from the same release, i.e. the library's own
+extract -> update pipeline (FACT_RETRIEVAL_PROMPT, update prompt, top-5 neighbour dedup, json_object,
+temperature 0.1 / top_p 0.1 / max_tokens 2000) and its default local Qdrant vector store.
+
+Unavoidable differences from the published numbers:
+  - `custom_instructions` (add.py) is a platform feature; the open-source library has no equivalent,
+    so it is not applied.
+  - embeddings: the platform's embedder is not public and the library default is OpenAI
+    text-embedding-3-small; we use a local sentence-transformers model (`embedder` option; pass
+    `embedder=openai:text-embedding-3-small` with OPENAI_API_KEY set to use OpenAI's).
+  - each speaker gets its own Memory/Qdrant directory (equivalent to the user_id filter, avoids two
+    threads sharing one embedded Qdrant instance); the library's telemetry-only "mem0migrations"
+    collection is also put there instead of ~/.mem0 (an embedded Qdrant folder can be opened once).
+LLM calls go to the vLLM endpoint through common.TrackedOpenAI (transport only).
 """
 import json
-import uuid
-from concurrent.futures import ThreadPoolExecutor
+import os
+import sys
+import threading
 
-import numpy as np
-from jinja2 import Template
-
-from common import iter_sessions, log, remove_code_blocks, speakers, topk_cosine
-from prompts.mem0_eval_prompts import ANSWER_PROMPT
-from prompts.mem0_prompts import FACT_RETRIEVAL_PROMPT, get_update_memory_messages
+from common import third_party
 from .base import MemoryMethod
 
+os.environ.setdefault("MEM0_TELEMETRY", "False")
 
-def get_fact_retrieval_messages(message):
-    """mem0.memory.utils.get_fact_retrieval_messages"""
-    return FACT_RETRIEVAL_PROMPT, f"Input:\n{message}"
-
-
-def parse_messages(messages):
-    """mem0.memory.utils.parse_messages"""
-    response = ""
-    for msg in messages:
-        if msg["role"] == "system":
-            response += f"system: {msg['content']}\n"
-        if msg["role"] == "user":
-            response += f"user: {msg['content']}\n"
-        if msg["role"] == "assistant":
-            response += f"assistant: {msg['content']}\n"
-    return response
+_IMPORT_LOCK = threading.Lock()
+_INIT_LOCK = threading.Lock()
+_MODS = {}
+_DIMS = {}
 
 
-class _Store:
-    def __init__(self):
-        self.items = {}  # id -> {"text", "emb", "timestamp"}
+def _official():
+    with _IMPORT_LOCK:
+        if not _MODS:
+            src = os.path.join(third_party("mem0"), "evaluation", "src")
+            ev = os.path.join(third_party("mem0"), "evaluation")
+            for p in (ev, src):  # search.py does `from prompts import ...` (evaluation/prompts.py)
+                if p not in sys.path:
+                    sys.path.insert(0, p)
+            import mem0
+            from mem0 import Memory
+            from memzero.add import MemoryADD
+            from memzero.search import MemorySearch
+            if getattr(mem0, "__version__", "0.1.118") not in ("0.1.118",):
+                raise RuntimeError(f"expected mem0ai==0.1.118, found {mem0.__version__}")
+            _MODS.update(Memory=Memory, MemoryADD=MemoryADD, MemorySearch=MemorySearch)
+        return _MODS
 
-    def matrix(self):
-        ids = list(self.items)
-        if not ids:
-            return ids, None
-        return ids, np.stack([self.items[i]["emb"] for i in ids])
 
-    def search(self, qvec, k):
-        ids, mat = self.matrix()
-        idx, _ = topk_cosine(qvec, mat, k)
-        return [ids[i] for i in idx]
+class _LocalClient:
+    """MemoryClient-compatible facade over open-source `mem0.Memory`, one instance per user_id."""
+
+    def __init__(self, make_memory):
+        self._make = make_memory
+        self._mems = {}
+        self._lock = threading.Lock()
+
+    def _mem(self, user_id):
+        with self._lock:
+            if user_id not in self._mems:
+                self._mems[user_id] = self._make(user_id)
+            return self._mems[user_id]
+
+    def update_project(self, **kwargs):  # platform-only (custom_instructions)
+        return None
+
+    def delete_all(self, user_id):
+        self._mem(user_id).delete_all(user_id=user_id)
+
+    def add(self, messages, user_id, version=None, metadata=None, enable_graph=False):
+        return self._mem(user_id).add(messages, user_id=user_id, metadata=metadata)
+
+    def search(self, query, user_id, top_k=10, filter_memories=False, **kwargs):
+        res = self._mem(user_id).search(query, user_id=user_id, limit=top_k)
+        return res["results"] if isinstance(res, dict) else res
 
 
 class Mem0(MemoryMethod):
     name = "mem0"
-    default_cfg = {"embed_model": "sentence-transformers/all-MiniLM-L6-v2", "batch_size": 2, "top_k": 30,
-                   "build_temperature": 0.1, "build_max_tokens": 2000, "answer_max_tokens": 1024}
+    default_cfg = {"embedder": "huggingface:sentence-transformers/all-MiniLM-L6-v2",
+                   "batch_size": 2,  # MemoryADD default
+                   "top_k": 30}      # evaluation/Makefile: run-mem0-search --top_k 30
+
+    @classmethod
+    def preload(cls, llm, mem_dir, cfg):
+        _official()
 
     def __init__(self, llm, embedder_fn=None, **cfg):
         super().__init__(llm, embedder_fn, **cfg)
-        self.emb = embedder_fn(self.cfg["embed_model"])
-        self.stores = {}
+        self.mods = _official()
 
-    # ------------------------------------------------------------------ add
-    def _add(self, store, messages, timestamp):
-        system_prompt, user_prompt = get_fact_retrieval_messages(parse_messages(messages))
-        resp = self.llm.chat([{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-                             temperature=self.cfg["build_temperature"], max_tokens=self.cfg["build_max_tokens"],
-                             response_format={"type": "json_object"}, tag="build")
-        try:
-            facts = json.loads(remove_code_blocks(resp))["facts"]
-            facts = [f for f in facts if isinstance(f, str) and f.strip()]
-        except Exception:
-            facts = []
-        if not facts:
-            return
-
-        fact_embs = {f: e for f, e in zip(facts, self.emb.encode(facts))}
-        old = {}
-        for f in facts:
-            for mid in store.search(fact_embs[f], 5):
-                old[mid] = {"id": mid, "text": store.items[mid]["text"]}
-        old = list(old.values())
-        temp_map = {}
-        for i, item in enumerate(old):
-            temp_map[str(i)] = item["id"]
-            old[i] = {"id": str(i), "text": item["text"]}
-
-        prompt = get_update_memory_messages(old, facts)
-        resp = self.llm.chat([{"role": "user", "content": prompt}], temperature=self.cfg["build_temperature"],
-                             max_tokens=self.cfg["build_max_tokens"], response_format={"type": "json_object"},
-                             tag="build")
-        try:
-            actions = json.loads(remove_code_blocks(resp)) if resp.strip() else {}
-        except Exception:
-            actions = {}
-
-        for a in actions.get("memory", []) if isinstance(actions, dict) else []:
+    def _make_memory(self, user_id):
+        provider, model = self.cfg["embedder"].split(":", 1)
+        emb_cfg = {"model": model}
+        dims = None
+        if provider == "huggingface":  # Qdrant needs the dimension up front (library default is 1536)
+            with _INIT_LOCK:
+                if model not in _DIMS:
+                    from sentence_transformers import SentenceTransformer
+                    _DIMS[model] = SentenceTransformer(model, device="cpu").get_sentence_embedding_dimension()
+            dims = emb_cfg["embedding_dims"] = _DIMS[model]
+        path = os.path.join(self.store_dir, user_id)
+        os.makedirs(path, exist_ok=True)
+        config = {
+            "llm": {"provider": "openai", "config": {"model": self.llm.model, "api_key": "EMPTY",
+                                                     "openai_base_url": self.llm.client.base_url.__str__()}},
+            "embedder": {"provider": provider, "config": emb_cfg},
+            "vector_store": {"provider": "qdrant", "config": {
+                "collection_name": "mem0", "path": os.path.join(path, "qdrant"), "on_disk": True,
+                **({"embedding_model_dims": dims} if dims else {})}},
+            "history_db_path": os.path.join(path, "history.db"),
+        }
+        # Memory.__init__ also opens a "mem0migrations" telemetry collection at <mem0_dir>/migrations_qdrant;
+        # an embedded Qdrant folder can only be opened once per process, so give each instance its own.
+        import mem0.memory.main as mm
+        with _INIT_LOCK:
+            old, mm.mem0_dir = mm.mem0_dir, path
             try:
-                text, ev = a.get("text"), a.get("event")
-                if not text:
-                    continue
-                if ev == "ADD":
-                    e = fact_embs.get(text)
-                    store.items[str(uuid.uuid4())] = {"text": text, "timestamp": timestamp,
-                                                      "emb": e if e is not None else self.emb.encode(text)}
-                elif ev == "UPDATE":
-                    mid = temp_map[str(a.get("id"))]
-                    e = fact_embs.get(text)
-                    store.items[mid] = {"text": text, "timestamp": timestamp,
-                                        "emb": e if e is not None else self.emb.encode(text)}
-                elif ev == "DELETE":
-                    store.items.pop(temp_map[str(a.get("id"))], None)
-            except Exception as ex:  # hallucinated ids etc. are skipped, like the original
-                log(f"[mem0][{self.sid}] skip action {a}: {ex}")
+                m = self.mods["Memory"].from_config(config)
+            finally:
+                mm.mem0_dir = old
+        m.llm.client = self.llm.openai_client(self)
+        return m
 
-    def _build_speaker(self, sample, me):
-        store = _Store()
-        bs = self.cfg["batch_size"]
-        sessions = list(iter_sessions(sample))
-        total = sum((len(t) + bs - 1) // bs for _, _, t in sessions)
-        k = 0
-        for _, date_time, turns in sessions:
-            msgs = [{"role": "user" if t["speaker"] == me else "assistant",
-                     "content": f"{t['speaker']}: {t['text']}"} for t in turns]
-            for i in range(0, len(msgs), bs):
-                self._add(store, msgs[i:i + bs], date_time)
-                k += 1
-                self.tick(k, total, f"build[{me}]", f"memories={len(store.items)}")
-        return store
+    def _client(self):
+        return _LocalClient(self._make_memory)
 
+    # ------------------------------------------------------------------ build
     def build(self, sample):
-        a, b = speakers(sample)
-        with ThreadPoolExecutor(2) as ex:  # the two speaker stores are independent (as in add.py)
-            fa, fb = ex.submit(self._build_speaker, sample, a), ex.submit(self._build_speaker, sample, b)
-            self.stores = {a: fa.result(), b: fb.result()}
+        adder = self.mods["MemoryADD"].__new__(self.mods["MemoryADD"])
+        adder.mem0_client, adder.batch_size, adder.data_path, adder.data, adder.is_graph = \
+            self._client(), self.cfg["batch_size"], None, None, False
+        self.adder_client = adder.mem0_client
+        adder.process_conversation(sample, 0)
+        a, b = sample["conversation"]["speaker_a"], sample["conversation"]["speaker_b"]
+        self._save_meta(a, b)
+
+    def _save_meta(self, a, b):
         self.speakers = (a, b)
+        with open(os.path.join(self.store_dir, "speakers.json"), "w") as f:
+            json.dump([a, b], f)
 
-    def state_dict(self):
-        return {"speakers": self.speakers, "stores": {k: v.items for k, v in self.stores.items()}}
+    def save(self):
+        pass  # Qdrant + history.db are already on disk
 
-    def load_state_dict(self, state):
-        self.speakers = tuple(state["speakers"])
-        self.stores = {}
-        for k, items in state["stores"].items():
-            s = _Store()
-            s.items = items
-            self.stores[k] = s
+    def load(self):
+        with open(os.path.join(self.store_dir, "speakers.json")) as f:
+            self.speakers = tuple(json.load(f))
 
     # ------------------------------------------------------------------ answer
+    def _searcher(self):
+        if getattr(self, "_s", None) is None:
+            S = self.mods["MemorySearch"]
+            s = S.__new__(S)
+            s.mem0_client = getattr(self, "adder_client", None) or self._client()
+            s.top_k, s.filter_memories, s.is_graph = self.cfg["top_k"], False, False
+            s.openai_client = self.llm.openai_client(self)
+            from prompts import ANSWER_PROMPT  # evaluation/prompts.py
+            s.ANSWER_PROMPT = ANSWER_PROMPT
+            self._s = s
+        return self._s
+
     def answer(self, qa, question):
-        qv = self.emb.encode(question, is_query=True)
+        os.environ["MODEL"] = self.llm.model  # search.py reads the answer model from $MODEL
         a, b = self.speakers
-        mems = {}
-        for spk in (a, b):
-            st = self.stores[spk]
-            mems[spk] = [f"{st.items[m]['timestamp']}: {st.items[m]['text']}" for m in st.search(qv, self.cfg["top_k"])]
-        prompt = Template(ANSWER_PROMPT).render(
-            speaker_1_user_id=a, speaker_2_user_id=b,
-            speaker_1_memories=json.dumps(mems[a], indent=4), speaker_2_memories=json.dumps(mems[b], indent=4),
-            question=question)
-        pred = self.llm.chat([{"role": "system", "content": prompt}], temperature=0.0,
-                             max_tokens=self.cfg["answer_max_tokens"], tag="answer")
-        ctx = f"{a}:\n" + "\n".join(mems[a]) + f"\n\n{b}:\n" + "\n".join(mems[b])
-        return {"prediction": pred.strip(), "context": ctx}
+        (resp, m1, m2, *_rest) = self._searcher().answer_question(
+            f"{a}_0", f"{b}_0", question, qa.get("answer", ""), qa["category"])
+        ctx = f"{a}:\n" + "\n".join(f"{x['timestamp']}: {x['memory']}" for x in m1) + \
+              f"\n\n{b}:\n" + "\n".join(f"{x['timestamp']}: {x['memory']}" for x in m2)
+        return {"prediction": (resp or "").strip(), "context": ctx}

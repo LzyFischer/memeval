@@ -1,10 +1,8 @@
-vllm>=0.8.5          # serves Qwen3-8B / gemma-3-4b-it (install in the same or a separate env)
-openai>=1.40
-sentence-transformers>=3.0
-transformers>=4.51
-numpy
-nltk
-jinja2
-rank_bm25            # SimpleMem lexical layer
-dateparser           # SimpleMem symbolic layer (time_expression -> range)
-llmlingua            # LightMem pre-compression (set compress=false to skip)
+# One Python 3.11 env for all methods (LightMem requires <3.12). vLLM can live in another env.
+# Versions are the official repos' own pins: SimpleMem's requirements.txt (lancedb 0.25.3 + tantivy,
+# litellm, llmlingua 0.2.2, ...) uses the same versions as LightMem's pyproject for every shared package
+# (openai 2.3.0, transformers 4.57.0, sentence-transformers 5.1.1, qdrant-client 1.15.1, numpy 2.2.6).
+# LightMem itself is installed separately with --no-deps (see README).
+torch==2.8.0
+-r third_party/SimpleMem/requirements.txt
+mem0ai==0.1.118

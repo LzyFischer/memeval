@@ -16,7 +16,7 @@ source scripts/_vllm.sh
 : "${WORKERS:=10}"
 : "${QA_WORKERS:=8}"
 : "${LOG_INTERVAL:=30}"         # seconds between progress lines
-: "${METHOD_OPTS:=}"             # e.g. "top_k=10 compress=false"
+: "${METHOD_OPTS:=}"             # e.g. "top_k=10"
 
 split_args=()
 [[ -n "$SPLIT_FILE" ]] && split_args=(--split_file "$SPLIT_FILE" --split "$SPLIT")
